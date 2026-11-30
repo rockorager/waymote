@@ -23,7 +23,7 @@ const runtime_safety = switch (@import("builtin").mode) {
     .Debug, .ReleaseSafe => true,
     .ReleaseFast, .ReleaseSmall => false,
 };
-const BitWriter = @import("BitWriter.zig");
+pub const BitWriter = @import("BitWriter.zig");
 const cavlc = @import("cavlc.zig");
 const transform = @import("transform.zig");
 

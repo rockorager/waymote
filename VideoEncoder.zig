@@ -12,6 +12,7 @@ const VideoEncoder = @This();
 const std = @import("std");
 const ColorConvert = @import("ColorConvert");
 const H264Encoder = @import("h264");
+const VaapiEncoder = @import("VaapiEncoder.zig");
 
 const linux = std.os.linux;
 const log = std.log.scoped(.video_encoder);
@@ -118,6 +119,12 @@ const PendingFrame = struct {
     metadata: Metadata,
 };
 
+/// The software encoder, or the GPU's through VA-API.
+const Backend = union(enum) {
+    software: H264Encoder,
+    vaapi: VaapiEncoder,
+};
+
 /// One encoder session. A configuration change replaces the whole session and
 /// its RTP SSRC, which tells the gateway the media timeline restarted.
 ///
@@ -125,7 +132,7 @@ const PendingFrame = struct {
 /// (including scrolls) or intra coded, and macroblocks that rate control left
 /// coarse are refined once the screen stops changing.
 const Encoder = struct {
-    h264: H264Encoder,
+    backend: Backend,
     planes: []u8,
     config: Config,
     generation: u32,
@@ -142,20 +149,45 @@ const Encoder = struct {
         config: Config,
         generation: u32,
         ssrc: u32,
+        hardware: bool,
     ) !Encoder {
         const width: usize = config.encoded_width;
         const height: usize = config.encoded_height;
-        const planes = try allocator.alloc(u8, width * height * 3 / 2);
-        errdefer allocator.free(planes);
-        const h264 = try H264Encoder.init(allocator, .{
-            .width = config.encoded_width,
-            .height = config.encoded_height,
-            .qp = finest_qp,
-            .bitrate_kbps = config.bitrate_kbps,
-            .fps = config.fps,
-            .keyframe_interval = max_gop_length,
-            .max_gop_length = max_gop_length,
-        });
+        const backend: Backend = backend: {
+            if (hardware) {
+                if (VaapiEncoder.init(allocator, .{
+                    .raw_width = config.raw_width,
+                    .raw_height = config.raw_height,
+                    .width = config.encoded_width,
+                    .height = config.encoded_height,
+                    .bitrate_kbps = config.bitrate_kbps,
+                    .fps = config.fps,
+                    .max_gop_length = max_gop_length,
+                })) |vaapi| {
+                    break :backend .{ .vaapi = vaapi };
+                } else |err| {
+                    log.info("VA-API encoder unavailable ({t}); encoding in software", .{err});
+                }
+            }
+            break :backend .{ .software = try H264Encoder.init(allocator, .{
+                .width = config.encoded_width,
+                .height = config.encoded_height,
+                .qp = finest_qp,
+                .bitrate_kbps = config.bitrate_kbps,
+                .fps = config.fps,
+                .keyframe_interval = max_gop_length,
+                .max_gop_length = max_gop_length,
+            }) };
+        };
+        // The GPU converts colour itself; only the software encoder needs I420 planes.
+        const planes = if (backend == .software)
+            allocator.alloc(u8, width * height * 3 / 2) catch |err| {
+                var software = backend.software;
+                software.deinit();
+                return err;
+            }
+        else
+            @constCast(&[_]u8{});
         log.info("capturing {}x{} at {d} FPS and {d} kbps", .{
             config.raw_width,
             config.raw_height,
@@ -163,7 +195,7 @@ const Encoder = struct {
             config.bitrate_kbps,
         });
         return .{
-            .h264 = h264,
+            .backend = backend,
             .planes = planes,
             .config = config,
             .generation = generation,
@@ -174,7 +206,10 @@ const Encoder = struct {
     }
 
     fn close(self: *Encoder, allocator: std.mem.Allocator) void {
-        self.h264.deinit();
+        switch (self.backend) {
+            .software => |*h264| h264.deinit(),
+            .vaapi => |*vaapi| vaapi.deinit(),
+        }
         allocator.free(self.planes);
     }
 
@@ -186,6 +221,14 @@ const Encoder = struct {
         const raw_width: usize = self.config.raw_width;
         const raw_height: usize = self.config.raw_height;
         if (data.len < raw_width * raw_height * 4) return error.ShortVideoFrame;
+        if (self.backend == .vaapi) {
+            self.planes_complete = true;
+            return self.backend.vaapi.encode(
+                .{ .data = data, .stride = raw_width * 4 },
+                .{ .first = damage.first, .end = damage.end },
+                force_keyframe,
+            );
+        }
         const rows: Rows = if (self.planes_complete and width == raw_width and height == raw_height) .{
             .first = damage.first & ~@as(u32, 1),
             .end = @min(@as(u32, @intCast(height)), (damage.end + 1) & ~@as(u32, 1)),
@@ -210,9 +253,11 @@ const Encoder = struct {
 
     /// Encodes the converted planes, of which only `rows` changed.
     fn encodePlanes(self: *Encoder, rows: Rows, force_keyframe: bool) ![]const u8 {
+        // The VA-API input surface still holds the last frame.
+        if (self.backend == .vaapi) return self.backend.vaapi.encode(null, .{ .first = rows.first, .end = rows.end }, force_keyframe);
         const width: usize = self.config.encoded_width;
         const height: usize = self.config.encoded_height;
-        return self.h264.encode(.{
+        return self.backend.software.encode(.{
             .y = self.planes[0 .. width * height],
             .u = self.planes[width * height ..][0 .. width * height / 4],
             .v = self.planes[width * height * 5 / 4 ..][0 .. width * height / 4],
@@ -227,7 +272,16 @@ const Encoder = struct {
     fn encodeIdle(self: *Encoder, keyframe: bool) !?[]const u8 {
         std.debug.assert(self.planes_complete);
         if (keyframe) return try self.encodePlanes(.{ .first = 0, .end = 0 }, true);
-        return self.h264.refine();
+        return switch (self.backend) {
+            .software => |*h264| try h264.refine(),
+            .vaapi => null,
+        };
+    }
+
+    /// Whether `encodeIdle` would sharpen what rate control left coarse; the
+    /// VA-API encoder does not refine.
+    fn refinementPending(self: *const Encoder) bool {
+        return self.backend == .software and self.backend.software.refinementPending();
     }
 
     fn rtpTimestamp(self: *const Encoder) u32 {
@@ -249,6 +303,8 @@ keyframe_requested: bool = false,
 work_event_fd: std.posix.fd_t,
 notification_event_fd: std.posix.fd_t,
 thread: ?std.Thread = null,
+/// Tries the GPU encoder first; WAYMOTE_VIDEO_ENCODER=software turns it off.
+hardware: bool = true,
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !VideoEncoder {
     const work_event_fd = try createEventFd();
@@ -260,7 +316,13 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !VideoEn
         .options = options,
         .work_event_fd = work_event_fd,
         .notification_event_fd = notification_event_fd,
+        .hardware = hardwareRequested(),
     };
+}
+
+fn hardwareRequested() bool {
+    const value = std.c.getenv("WAYMOTE_VIDEO_ENCODER") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(value), "software");
 }
 
 pub fn start(self: *VideoEncoder) !void {
@@ -397,7 +459,7 @@ fn runInner(self: *VideoEncoder) !void {
                 continue;
             }
             const keyframe = self.takeKeyframeRequest();
-            if (!keyframe and !active.?.h264.refinementPending()) {
+            if (!keyframe and !active.?.refinementPending()) {
                 try self.waitForEvents(-1);
                 continue;
             }
@@ -408,6 +470,8 @@ fn runInner(self: *VideoEncoder) !void {
             }
             const refined = active.?.encodeIdle(keyframe) catch |err| {
                 log.warn("idle video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
+                // A failing GPU encoder is not retried; the session continues in software.
+                if (active.?.backend == .vaapi) self.hardware = false;
                 active.?.close(self.allocator);
                 encoder = null;
                 reset_prepared = false;
@@ -446,7 +510,7 @@ fn runInner(self: *VideoEncoder) !void {
             encoder = null;
         }
         if (encoder == null) {
-            encoder = Encoder.open(self.allocator, config, metadata.generation, next_ssrc) catch |err| {
+            encoder = Encoder.open(self.allocator, config, metadata.generation, next_ssrc, self.hardware) catch |err| {
                 log.warn("video encoder start failed: {t}; retrying in {d} ms", .{
                     err,
                     restart_delay_ms,
@@ -467,6 +531,7 @@ fn runInner(self: *VideoEncoder) !void {
 
         const access_unit = active.encode(frame.data, metadata.damage, self.takeKeyframeRequest()) catch |err| {
             log.warn("video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
+            if (active.backend == .vaapi) self.hardware = false;
             active.close(self.allocator);
             encoder = null;
             reset_prepared = false;
@@ -775,7 +840,7 @@ test "an encoded keyframe starts with headers and an IDR slice" {
         .encoded_height = 32,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, false);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 64 * 32 * 4);
     defer std.testing.allocator.free(frame);
@@ -798,7 +863,7 @@ test "a requested keyframe interrupts the GOP" {
         .encoded_height = 32,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, false);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 64 * 32 * 4);
     defer std.testing.allocator.free(frame);
@@ -825,7 +890,7 @@ test "after a full frame only damaged rows, widened to whole chroma rows, are co
         .encoded_height = 8,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, false);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 32 * 8 * 4);
     defer std.testing.allocator.free(frame);
