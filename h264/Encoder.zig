@@ -14,6 +14,9 @@
 
 const Encoder = @This();
 
+/// Takes I420 planes from the caller's colour conversion.
+pub const input_format = .i420;
+
 const std = @import("std");
 
 /// Safety checks follow this module's optimize mode, which build.zig sets to
@@ -24,11 +27,12 @@ const runtime_safety = switch (@import("builtin").mode) {
     .ReleaseFast, .ReleaseSmall => false,
 };
 pub const BitWriter = @import("BitWriter.zig");
+pub const ParameterSets = @import("ParameterSets.zig");
 const cavlc = @import("cavlc.zig");
 const transform = @import("transform.zig");
 
 const Block = transform.Block;
-const log2_max_frame_num = 16;
+const log2_max_frame_num = ParameterSets.log2_max_frame_num;
 /// Largest motion vector component considered, in whole pixels. Level 3.1 and
 /// above allow vertical components of up to 512.
 const search_range = 256;
@@ -708,69 +712,12 @@ fn findScrollCandidates(self: *Encoder) void {
 }
 
 fn writeParameterSets(self: *Encoder) !void {
-    const w = &self.writer;
-    // Sequence parameter set (7.3.2.1.1): Constrained Baseline.
-    try w.bits(66, 8);
-    try w.bits(0b1100_0000, 8);
-    try w.bits(levelIdc(self.mb_width * self.mb_height), 8);
-    try w.ue(0);
-    try w.ue(log2_max_frame_num - 4);
-    try w.ue(2);
-    try w.ue(1);
-    try w.flag(false);
-    try w.ue(@intCast(self.mb_width - 1));
-    try w.ue(@intCast(self.mb_height - 1));
-    try w.flag(true);
-    try w.flag(true);
-    const crop_right = (self.mb_width * 16 - self.config.width) / 2;
-    const crop_bottom = (self.mb_height * 16 - self.config.height) / 2;
-    const cropping = crop_right != 0 or crop_bottom != 0;
-    try w.flag(cropping);
-    if (cropping) {
-        try w.ue(0);
-        try w.ue(@intCast(crop_right));
-        try w.ue(0);
-        try w.ue(@intCast(crop_bottom));
-    }
-    // VUI with bitstream_restriction so decoders output each frame at once.
-    try w.flag(true);
-    try w.flag(false); // aspect_ratio_info_present_flag
-    try w.flag(false); // overscan_info_present_flag
-    try w.flag(false); // video_signal_type_present_flag
-    try w.flag(false); // chroma_loc_info_present_flag
-    try w.flag(false); // timing_info_present_flag
-    try w.flag(false); // nal_hrd_parameters_present_flag
-    try w.flag(false); // vcl_hrd_parameters_present_flag
-    try w.flag(false); // pic_struct_present_flag
-    try w.flag(true); // bitstream_restriction_flag
-    try w.flag(true); // motion_vectors_over_pic_boundaries_flag
-    try w.ue(0); // max_bytes_per_pic_denom
-    try w.ue(0); // max_bits_per_mb_denom
-    try w.ue(16); // log2_max_mv_length_horizontal
-    try w.ue(16); // log2_max_mv_length_vertical
-    try w.ue(0); // max_num_reorder_frames
-    try w.ue(1); // max_dec_frame_buffering
-    try w.trailing();
-    try w.finishNal(&self.output, self.allocator, 3, 7);
-
-    // Picture parameter set (7.3.2.2).
-    try w.ue(0);
-    try w.ue(0);
-    try w.flag(false); // entropy_coding_mode_flag: CAVLC
-    try w.flag(false); // bottom_field_pic_order_in_frame_present_flag
-    try w.ue(0); // num_slice_groups_minus1
-    try w.ue(0); // num_ref_idx_l0_default_active_minus1
-    try w.ue(0); // num_ref_idx_l1_default_active_minus1
-    try w.flag(false); // weighted_pred_flag
-    try w.bits(0, 2); // weighted_bipred_idc
-    try w.se(@as(i32, self.config.qp) - 26); // pic_init_qp_minus26
-    try w.se(0); // pic_init_qs_minus26
-    try w.se(0); // chroma_qp_index_offset
-    try w.flag(true); // deblocking_filter_control_present_flag
-    try w.flag(false); // constrained_intra_pred_flag
-    try w.flag(false); // redundant_pic_cnt_present_flag
-    try w.trailing();
-    try w.finishNal(&self.output, self.allocator, 3, 8);
+    try ParameterSets.write(&self.writer, &self.output, self.allocator, .{
+        .width = self.config.width,
+        .height = self.config.height,
+        .level_idc = levelIdc(self.mb_width * self.mb_height),
+        .pic_init_qp = self.config.qp,
+    });
 }
 
 /// The lowest level (Table A-1) whose MaxFS fits the frame, at least 3.1 so

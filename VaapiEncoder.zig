@@ -13,7 +13,9 @@
 const VaapiEncoder = @This();
 
 const std = @import("std");
-const BitWriter = @import("h264").BitWriter;
+const h264 = @import("h264");
+const BitWriter = h264.BitWriter;
+const ParameterSets = h264.ParameterSets;
 
 const log = std.log.scoped(.vaapi_encoder);
 
@@ -29,6 +31,9 @@ pub const Config = struct {
     /// Most pictures from one IDR picture to the next.
     max_gop_length: u32,
 };
+
+/// Takes captured frames; the GPU converts their colour.
+pub const input_format = .capture;
 
 /// A captured BGRX frame of `Config.raw_width` by `Config.raw_height`.
 pub const Frame = struct {
@@ -69,7 +74,6 @@ const color_standard_none: c_int = 0;
 const color_standard_bt601: c_int = 1;
 const source_range_reduced: u8 = 1;
 const rc_cbr: u32 = 0x2;
-const rc_vbr: u32 = 0x4;
 const progressive: c_int = 0x1;
 
 const buffer_enc_coded: c_int = 21;
@@ -86,7 +90,7 @@ const picture_short_term_reference: u32 = 0x8;
 const slice_type_p = 0;
 const slice_type_i = 2;
 /// frame_num wraps at 2^16, far beyond the gateway's 240-picture GOP.
-const log2_max_frame_num_minus4 = 12;
+const log2_max_frame_num_minus4 = ParameterSets.log2_max_frame_num - 4;
 
 const ConfigAttrib = extern struct {
     type: c_int,
@@ -335,6 +339,9 @@ const Va = struct {
     endPicture: *const fn (VADisplay, VAGenericID) callconv(.c) VAStatus,
     syncSurface: *const fn (VADisplay, VAGenericID) callconv(.c) VAStatus,
 
+    /// Opens libva and libva-drm and resolves every entry point this encoder
+    /// calls. Fails with `error.LibvaUnavailable` when a library or symbol is
+    /// missing, which makes the caller fall back to the software encoder.
     fn load() !Va {
         var libva = std.DynLib.open("libva.so.2") catch return error.LibvaUnavailable;
         errdefer libva.close();
@@ -374,18 +381,99 @@ const Va = struct {
         return va;
     }
 
+    /// Unloads both libraries. Call it only after the display is terminated.
     fn close(self: *Va) void {
         self.libva_drm.close();
         self.libva.close();
     }
 };
 
+// ─── Device ──────────────────────────────────────────────────────────────
+
+/// The VA display streamd encodes on. It is opened on first use and kept for
+/// the life of the process, so a new session after a resize does not reload
+/// libva and the driver. Only the video encoder thread uses it.
+const Device = struct {
+    va: Va,
+    drm_fd: std.posix.fd_t,
+    display: VADisplay,
+    /// The H.264 encode entrypoint sessions use.
+    entrypoint: c_int,
+
+    var shared: ?Device = null;
+
+    /// Returns the shared device, opening it on first use.
+    fn get() !*Device {
+        if (shared == null) shared = try find();
+        return &shared.?;
+    }
+
+    /// Loads libva and returns the first render node (/dev/dri/renderD128 to
+    /// renderD135) whose driver encodes Constrained Baseline H.264 with CBR
+    /// and has video processing. Trying each node finds the Intel GPU on
+    /// machines where another GPU owns renderD128. Opening a node needs
+    /// membership of the `render` group or a logind seat ACL.
+    fn find() !Device {
+        var va = try Va.load();
+        errdefer va.close();
+        var path_buffer: [32]u8 = undefined;
+        var node: u32 = 128;
+        while (node < 136) : (node += 1) {
+            const path = try std.fmt.bufPrintZ(&path_buffer, "/dev/dri/renderD{d}", .{node});
+            const result = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            if (std.os.linux.errno(result) != .SUCCESS) continue;
+            const fd: std.posix.fd_t = @intCast(result);
+            if (probe(&va, fd)) |device| {
+                log.info("encoding on {s}", .{path});
+                return device;
+            } else |err| {
+                log.info("{s} cannot encode: {t}", .{ path, err });
+                _ = std.os.linux.close(fd);
+            }
+        }
+        return error.NoVaapiDevice;
+    }
+
+    /// Initializes a VA display on `fd` and checks that it can encode. On
+    /// failure the display is terminated; the caller closes `fd`.
+    fn probe(va: *Va, fd: std.posix.fd_t) !Device {
+        const display = va.getDisplayDRM(fd);
+        if (display == null) return error.VaDisplayUnavailable;
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        // vaTerminate also frees the display after a failed vaInitialize.
+        errdefer _ = va.terminate(display);
+        if (va.initialize(display, &major, &minor) != 0) return error.VaInitializeFailed;
+        const entrypoint = try encodeEntrypoint(va, display);
+        var vpp = [_]ConfigAttrib{.{ .type = config_attrib_rt_format, .value = 0 }};
+        if (va.getConfigAttributes(display, profile_none, entrypoint_video_proc, &vpp, vpp.len) != 0 or
+            vpp[0].value == config_attrib_not_supported) return error.VaVideoProcessingUnsupported;
+        log.info("VA-API {d}.{d} encodes H.264 on this device", .{ major, minor });
+        return .{ .va = va.*, .drm_fd = fd, .display = display, .entrypoint = entrypoint };
+    }
+};
+
+/// Returns the low-power H.264 Constrained Baseline encode entrypoint if the
+/// driver offers it with 4:2:0 input and CBR, else the full one.
+fn encodeEntrypoint(va: *Va, display: VADisplay) !c_int {
+    for ([_]c_int{ entrypoint_enc_slice_lp, entrypoint_enc_slice }) |candidate| {
+        var attributes = [_]ConfigAttrib{
+            .{ .type = config_attrib_rt_format, .value = 0 },
+            .{ .type = config_attrib_rate_control, .value = 0 },
+        };
+        if (va.getConfigAttributes(display, profile_h264_constrained_baseline, candidate, &attributes, attributes.len) != 0) continue;
+        if (attributes[0].value == config_attrib_not_supported or attributes[0].value & rt_format_yuv420 == 0) continue;
+        if (attributes[1].value == config_attrib_not_supported or attributes[1].value & rc_cbr == 0) continue;
+        return candidate;
+    }
+    return error.VaH264EncodeUnsupported;
+}
+
 // ─── Encoder ─────────────────────────────────────────────────────────────
 
 allocator: std.mem.Allocator,
 config: Config,
-va: Va,
-drm_fd: std.posix.fd_t,
+va: *Va,
 display: VADisplay,
 va_config: VAGenericID = invalid_id,
 context: VAGenericID = invalid_id,
@@ -407,7 +495,12 @@ frame_num: u16 = 0,
 idr_pic_id: u16 = 0,
 gop_length: u32 = 0,
 started: bool = false,
+/// Re-encodes of the last picture left to send while the screen is idle.
+refinements_left: u32 = 0,
 
+/// Creates every encode and VPP resource for `config` on the shared device,
+/// opening the device on first use. Any failure destroys what was created
+/// and returns an error, so the caller can keep the software encoder.
 pub fn init(allocator: std.mem.Allocator, config: Config) !VaapiEncoder {
     if (config.width == 0 or config.height == 0 or config.width % 2 != 0 or config.height % 2 != 0 or
         config.raw_width == 0 or config.raw_height == 0)
@@ -415,40 +508,26 @@ pub fn init(allocator: std.mem.Allocator, config: Config) !VaapiEncoder {
         return error.UnsupportedDimensions;
     }
     if (config.fps == 0 or config.max_gop_length == 0) return error.InvalidEncoderConfig;
-    var va = try Va.load();
-    errdefer va.close();
-    const drm_fd = try openRenderNode();
-    errdefer _ = std.os.linux.close(drm_fd);
-    const display = va.getDisplayDRM(drm_fd);
-    if (display == null) return error.VaDisplayUnavailable;
-    var major: c_int = 0;
-    var minor: c_int = 0;
-    if (va.initialize(display, &major, &minor) != 0) return error.VaInitializeFailed;
-
+    const device = try Device.get();
     var self: VaapiEncoder = .{
         .allocator = allocator,
         .config = config,
-        .va = va,
-        .drm_fd = drm_fd,
-        .display = display,
+        .va = &device.va,
+        .display = device.display,
         .mb_width = (config.width + 15) / 16,
         .mb_height = (config.height + 15) / 16,
         .writer = .init(allocator),
     };
-    errdefer self.release();
-    try self.open();
-    log.info("encoding {}x{} on the GPU through VA-API {d}.{d}", .{ config.width, config.height, major, minor });
+    errdefer self.deinit();
+    try self.open(device.entrypoint);
+    log.info("encoding {}x{} on the GPU", .{ config.width, config.height });
     return self;
 }
 
+/// Destroys the session's VA objects that exist and frees its CPU buffers.
+/// The shared device stays open for the next session.
 pub fn deinit(self: *VaapiEncoder) void {
-    self.release();
-    self.va.close();
-    self.* = undefined;
-}
-
-fn release(self: *VaapiEncoder) void {
-    const va = &self.va;
+    const va = self.va;
     if (self.coded_buffer != invalid_id) _ = va.destroyBuffer(self.display, self.coded_buffer);
     if (self.image) |image| _ = va.destroyImage(self.display, image.image_id);
     if (self.vpp_context != invalid_id) _ = va.destroyContext(self.display, self.vpp_context);
@@ -457,24 +536,18 @@ fn release(self: *VaapiEncoder) void {
     if (self.context != invalid_id) _ = va.destroyContext(self.display, self.context);
     if (self.surfaces[0] != invalid_id) _ = va.destroySurfaces(self.display, &self.surfaces, self.surfaces.len);
     if (self.va_config != invalid_id) _ = va.destroyConfig(self.display, self.va_config);
-    _ = va.terminate(self.display);
-    _ = std.os.linux.close(self.drm_fd);
     self.output.deinit(self.allocator);
     self.writer.deinit();
+    self.* = undefined;
 }
 
-fn open(self: *VaapiEncoder) !void {
-    const va = &self.va;
-    const entrypoint = for ([_]c_int{ entrypoint_enc_slice_lp, entrypoint_enc_slice }) |candidate| {
-        var attributes = [_]ConfigAttrib{
-            .{ .type = config_attrib_rt_format, .value = 0 },
-            .{ .type = config_attrib_rate_control, .value = 0 },
-        };
-        if (va.getConfigAttributes(self.display, profile_h264_constrained_baseline, candidate, &attributes, attributes.len) != 0) continue;
-        if (attributes[0].value == config_attrib_not_supported or attributes[0].value & rt_format_yuv420 == 0) continue;
-        if (attributes[1].value == config_attrib_not_supported or attributes[1].value & rc_cbr == 0) continue;
-        break candidate;
-    } else return error.VaH264EncodeUnsupported;
+/// Creates the GPU resources for one session: an encode config on
+/// `entrypoint`, the NV12
+/// input and reconstructed surfaces with their encode context, the BGRX
+/// surface with a VPP context that converts it into the input surface, the
+/// BGRX staging image the CPU writes, and the coded buffer the driver fills.
+fn open(self: *VaapiEncoder, entrypoint: c_int) !void {
+    const va = self.va;
 
     var attributes = [_]ConfigAttrib{
         .{ .type = config_attrib_rt_format, .value = rt_format_yuv420 },
@@ -542,6 +615,7 @@ pub fn encode(self: *VaapiEncoder, frame: ?Frame, rows: Rows, force_keyframe: bo
         if (changed.end > changed.first) {
             try self.upload(value, changed);
             try self.convert();
+            self.refinements_left = self.config.fps;
         }
     }
     const keyframe = force_keyframe or !self.started or self.gop_length >= self.config.max_gop_length;
@@ -549,6 +623,12 @@ pub fn encode(self: *VaapiEncoder, frame: ?Frame, rows: Rows, force_keyframe: bo
         self.frame_num = 0;
         self.gop_length = 0;
         if (self.started) self.idr_pic_id +%= 1;
+        // A keyframe starts the picture over at the bitrate's coarse quality,
+        // including one a viewer requests while the screen is idle. Half a
+        // second refines it and stays below the gateway's one-second
+        // keyframe interval for older viewers, which would otherwise answer
+        // every refined keyframe with another keyframe.
+        self.refinements_left = @max(self.refinements_left, self.config.fps / 2);
     } else {
         self.frame_num +%= 1;
     }
@@ -560,9 +640,10 @@ pub fn encode(self: *VaapiEncoder, frame: ?Frame, rows: Rows, force_keyframe: bo
     return self.output.items;
 }
 
-/// Copies the changed rows of a captured frame into the RGB surface.
+/// Copies the changed rows of a captured frame into the mapped staging
+/// image, then uploads the whole image to the RGB surface.
 fn upload(self: *VaapiEncoder, frame: Frame, rows: Rows) !void {
-    const va = &self.va;
+    const va = self.va;
     const image = self.image.?;
     const row_bytes = self.config.raw_width * 4;
     if (frame.data.len < (rows.end - 1) * frame.stride + row_bytes) return error.ShortVideoFrame;
@@ -586,7 +667,7 @@ fn upload(self: *VaapiEncoder, frame: Frame, rows: Rows) !void {
 
 /// Converts and scales the RGB surface into the NV12 input surface on the GPU.
 fn convert(self: *VaapiEncoder) !void {
-    const va = &self.va;
+    const va = self.va;
     const output_region: Rectangle = .{
         .x = 0,
         .y = 0,
@@ -609,8 +690,14 @@ fn convert(self: *VaapiEncoder) !void {
     try self.check(ended);
 }
 
+/// Encodes the NV12 input surface as one picture with a single slice. IDR
+/// pictures also send the sequence, rate control, frame rate, and HRD
+/// parameters. P pictures reference the previous reconstruction. The driver
+/// reconstructs into `surfaces[target]`, and `output` receives the parameter
+/// sets (for IDR pictures) followed by the coded slice. All parameter buffers
+/// are destroyed before returning.
 fn encodePicture(self: *VaapiEncoder, keyframe: bool, target: usize) !void {
-    const va = &self.va;
+    const va = self.va;
     var buffers: [6]VAGenericID = @splat(invalid_id);
     var count: usize = 0;
     defer for (buffers[0..count]) |buffer| {
@@ -699,13 +786,17 @@ fn encodePicture(self: *VaapiEncoder, keyframe: bool, target: usize) !void {
     try self.readCoded();
 }
 
+/// Creates a VA buffer of `kind` from `data` in the encode context and appends
+/// its ID to `buffers`, so `encodePicture` renders and later destroys it.
 fn addBuffer(self: *VaapiEncoder, buffers: []VAGenericID, count: *usize, kind: c_int, data: *const anyopaque, size: usize) !void {
     try self.check(self.va.createBuffer(self.display, self.context, kind, @intCast(size), 1, data, &buffers[count.*]));
     count.* += 1;
 }
 
+/// Maps the coded buffer after encoding and appends each segment the driver
+/// wrote to `output`. An empty result is an error.
 fn readCoded(self: *VaapiEncoder) !void {
-    const va = &self.va;
+    const va = self.va;
     var mapped: ?*anyopaque = null;
     try self.check(va.mapBuffer(self.display, self.coded_buffer, &mapped));
     defer _ = va.unmapBuffer(self.display, self.coded_buffer);
@@ -721,79 +812,36 @@ fn readCoded(self: *VaapiEncoder) !void {
 /// Writes the SPS and PPS that match the parameters `encodePicture` gives
 /// the driver, which codes its slice headers against them.
 fn writeParameterSets(self: *VaapiEncoder) !void {
-    const w = &self.writer;
-    // Sequence parameter set (7.3.2.1.1): Constrained Baseline, level 5.2.
-    try w.bits(66, 8);
-    try w.bits(0b1100_0000, 8);
-    try w.bits(52, 8);
-    try w.ue(0); // seq_parameter_set_id
-    try w.ue(log2_max_frame_num_minus4);
-    try w.ue(2); // pic_order_cnt_type
-    try w.ue(1); // max_num_ref_frames
-    try w.flag(false); // gaps_in_frame_num_value_allowed_flag
-    try w.ue(self.mb_width - 1);
-    try w.ue(self.mb_height - 1);
-    try w.flag(true); // frame_mbs_only_flag
-    try w.flag(true); // direct_8x8_inference_flag
-    const crop_right = (self.mb_width * 16 - self.config.width) / 2;
-    const crop_bottom = (self.mb_height * 16 - self.config.height) / 2;
-    const cropping = crop_right != 0 or crop_bottom != 0;
-    try w.flag(cropping);
-    if (cropping) {
-        try w.ue(0);
-        try w.ue(crop_right);
-        try w.ue(0);
-        try w.ue(crop_bottom);
-    }
-    // VUI with bitstream_restriction so decoders output each frame at once.
-    try w.flag(true);
-    for (0..8) |_| try w.flag(false); // aspect ratio through pic_struct
-    try w.flag(true); // bitstream_restriction_flag
-    try w.flag(true); // motion_vectors_over_pic_boundaries_flag
-    try w.ue(0); // max_bytes_per_pic_denom
-    try w.ue(0); // max_bits_per_mb_denom
-    try w.ue(16); // log2_max_mv_length_horizontal
-    try w.ue(16); // log2_max_mv_length_vertical
-    try w.ue(0); // max_num_reorder_frames
-    try w.ue(1); // max_dec_frame_buffering
-    try w.trailing();
-    try w.finishNal(&self.output, self.allocator, 3, 7);
-
-    // Picture parameter set (7.3.2.2).
-    try w.ue(0); // pic_parameter_set_id
-    try w.ue(0); // seq_parameter_set_id
-    try w.flag(false); // entropy_coding_mode_flag: CAVLC
-    try w.flag(false); // bottom_field_pic_order_in_frame_present_flag
-    try w.ue(0); // num_slice_groups_minus1
-    try w.ue(0); // num_ref_idx_l0_default_active_minus1
-    try w.ue(0); // num_ref_idx_l1_default_active_minus1
-    try w.flag(false); // weighted_pred_flag
-    try w.bits(0, 2); // weighted_bipred_idc
-    try w.se(0); // pic_init_qp_minus26: pic_init_qp is 26
-    try w.se(0); // pic_init_qs_minus26
-    try w.se(0); // chroma_qp_index_offset
-    try w.flag(true); // deblocking_filter_control_present_flag
-    try w.flag(false); // constrained_intra_pred_flag
-    try w.flag(false); // redundant_pic_cnt_present_flag
-    try w.trailing();
-    try w.finishNal(&self.output, self.allocator, 3, 8);
+    try ParameterSets.write(&self.writer, &self.output, self.allocator, .{
+        .width = self.config.width,
+        .height = self.config.height,
+        .level_idc = 52,
+        .pic_init_qp = 26,
+    });
 }
 
+/// Whether `refine` would send another picture. After the screen changes,
+/// up to one second of P pictures re-encode the last picture while it stays
+/// idle, so detail that rate control dropped during motion comes back. They
+/// stop before the GOP ends, so refinement never forces an IDR picture.
+pub fn refinementPending(self: *const VaapiEncoder) bool {
+    return self.refinements_left > 0 and self.gop_length + 1 < self.config.max_gop_length;
+}
+
+/// Re-encodes the last picture as a P picture that codes what the previous
+/// pictures left out. The result is valid until the next call.
+pub fn refine(self: *VaapiEncoder) !?[]const u8 {
+    if (!self.refinementPending()) return null;
+    self.refinements_left -= 1;
+    return try self.encode(null, .{ .first = 0, .end = 0 }, false);
+}
+
+/// Turns a VAStatus into an error, logging the driver's description of any
+/// failure.
 fn check(self: *VaapiEncoder, status: VAStatus) !void {
     if (status == 0) return;
     log.warn("VA-API call failed: {s}", .{self.va.errorStr(status)});
     return error.VaCallFailed;
-}
-
-fn openRenderNode() !std.posix.fd_t {
-    var path_buffer: [32]u8 = undefined;
-    var minor: u32 = 128;
-    while (minor < 136) : (minor += 1) {
-        const path = try std.fmt.bufPrintZ(&path_buffer, "/dev/dri/renderD{d}", .{minor});
-        const result = std.os.linux.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        if (std.os.linux.errno(result) == .SUCCESS) return @intCast(result);
-    }
-    return error.RenderNodeUnavailable;
 }
 
 test "the libva structures match the C layout" {
@@ -803,4 +851,15 @@ test "the libva structures match the C layout" {
     try std.testing.expectEqual(48, @sizeOf(CodedBufferSegment));
     try std.testing.expectEqual(24, @sizeOf(SurfaceAttrib));
     try std.testing.expectEqual(224, @sizeOf(ProcPipelineParameters));
+    try std.testing.expectEqual(8, @sizeOf(ConfigAttrib));
+    try std.testing.expectEqual(120, @sizeOf(Image));
+    try std.testing.expectEqual(8, @sizeOf(Rectangle));
+    try std.testing.expectEqual(8, @sizeOf(ColorProperties));
+    try std.testing.expectEqual(1132, @sizeOf(SequenceParameters));
+    try std.testing.expectEqual(648, @sizeOf(PictureParameters));
+    try std.testing.expectEqual(3140, @sizeOf(SliceParameters));
+    // Misc parameter buffers: the type word, then the C payload struct.
+    try std.testing.expectEqual(4 + 60, @sizeOf(RateControl));
+    try std.testing.expectEqual(4 + 24, @sizeOf(FrameRate));
+    try std.testing.expectEqual(4 + 24, @sizeOf(Hrd));
 }
