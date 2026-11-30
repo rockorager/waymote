@@ -163,14 +163,19 @@ pub fn apply(self: *RemoteInput, command: Command) void {
         .pointer_button => |button| self.applyButton(time, button.button, button.pressed),
         .pointer_scroll => |scroll| {
             const pointer = self.pointer orelse return;
-            pointer.axisSource(.continuous);
+            // Each axis goes in its own frame. wlroots 0.19 aborts the
+            // compositor (labwc) when one virtual pointer frame carries both
+            // a horizontal and a vertical axis event.
             if (scroll.dx != 0) {
+                pointer.axisSource(.continuous);
                 pointer.axis(time, .horizontal_scroll, wl.Fixed.fromDouble(scroll.dx));
+                pointer.frame();
             }
             if (scroll.dy != 0) {
+                pointer.axisSource(.continuous);
                 pointer.axis(time, .vertical_scroll, wl.Fixed.fromDouble(scroll.dy));
+                pointer.frame();
             }
-            pointer.frame();
         },
         .keyboard_key => |key| self.applyKey(time, key.key, key.keysym, key.state),
         .release_all => self.releaseAll(),
