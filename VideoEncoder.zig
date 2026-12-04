@@ -1,10 +1,10 @@
-//! Runs the software video encoder without blocking Wayland capture or input.
+//! Runs the video encoder backends without blocking Wayland capture or input.
 //!
 //! Capture owns a fixed three-slot pool: one frame may be encoding, one may
 //! wait, and the third keeps allocation independent of the worker. A new
 //! capture replaces the waiting frame rather than building latency. The worker
-//! converts each frame to I420, encodes it with Waymote's H.264 encoder, asks
-//! the main loop to publish correlation metadata, and only then sends the
+//! encodes each frame with the first backend that starts (see `Backend`),
+//! asks the main loop to publish correlation metadata, and only then sends the
 //! access unit, so the RTP receiver always finds metadata for a complete frame.
 
 const VideoEncoder = @This();
@@ -12,6 +12,7 @@ const VideoEncoder = @This();
 const std = @import("std");
 const ColorConvert = @import("ColorConvert");
 const H264Encoder = @import("h264");
+const VaapiEncoder = @import("VaapiEncoder.zig");
 
 const linux = std.os.linux;
 const log = std.log.scoped(.video_encoder);
@@ -118,14 +119,115 @@ const PendingFrame = struct {
     metadata: Metadata,
 };
 
+/// The encoder backends, in the order `auto` tries them. Software comes last
+/// and must always start.
+///
+/// To add a backend, add a field here and a case in `init`. The backend type
+/// provides `deinit`, `encode`, `refinementPending`, and `refine`, and
+/// declares `input_format`:
+/// - `.capture`: `encode(?Frame, Rows, force_keyframe)` takes captured BGRX
+///   frames as its `Frame{ data, stride }`; null re-encodes the last frame.
+/// - `.i420`: `encode(Picture, ?Rows, force_keyframe)` takes the I420 planes
+///   `ColorConvert` produces.
+/// It must produce Constrained Baseline at level 5.2 or lower, which the
+/// gateway advertises, with an SPS and PPS before every IDR picture
+/// (`h264.ParameterSets` writes them).
+const Backend = union(enum) {
+    vaapi: VaapiEncoder,
+    software: H264Encoder,
+
+    const Kind = std.meta.Tag(Backend);
+    const Set = std.EnumSet(Kind);
+
+    fn init(kind: Kind, allocator: std.mem.Allocator, config: Config) !Backend {
+        return switch (kind) {
+            .vaapi => .{ .vaapi = try VaapiEncoder.init(allocator, .{
+                .raw_width = config.raw_width,
+                .raw_height = config.raw_height,
+                .width = config.encoded_width,
+                .height = config.encoded_height,
+                .bitrate_kbps = config.bitrate_kbps,
+                .fps = config.fps,
+                .max_gop_length = max_gop_length,
+            }) },
+            .software => .{ .software = try H264Encoder.init(allocator, .{
+                .width = config.encoded_width,
+                .height = config.encoded_height,
+                .qp = finest_qp,
+                .bitrate_kbps = config.bitrate_kbps,
+                .fps = config.fps,
+                .keyframe_interval = max_gop_length,
+                .max_gop_length = max_gop_length,
+            }) },
+        };
+    }
+
+    fn deinit(self: *Backend) void {
+        switch (self.*) {
+            inline else => |*backend| backend.deinit(),
+        }
+    }
+
+    /// Whether the backend takes captured frames rather than I420 planes.
+    fn takesCapture(self: *const Backend) bool {
+        return switch (self.*) {
+            inline else => |*backend| @TypeOf(backend.*).input_format == .capture,
+        };
+    }
+
+    /// Encodes a captured frame on a `.capture` backend; a null frame
+    /// re-encodes the last one.
+    fn encodeCapture(self: *Backend, data: ?[]const u8, stride: usize, rows: Rows, force_keyframe: bool) ![]const u8 {
+        switch (self.*) {
+            inline else => |*backend| {
+                const T = @TypeOf(backend.*);
+                if (comptime T.input_format != .capture) unreachable;
+                const frame: ?T.Frame = if (data) |bytes| .{ .data = bytes, .stride = stride } else null;
+                return backend.encode(frame, .{ .first = rows.first, .end = rows.end }, force_keyframe);
+            },
+        }
+    }
+
+    /// Encodes I420 planes on an `.i420` backend.
+    fn encodeI420(self: *Backend, picture: H264Encoder.Picture, rows: Rows, force_keyframe: bool) ![]const u8 {
+        switch (self.*) {
+            inline else => |*backend| {
+                if (comptime @TypeOf(backend.*).input_format != .i420) unreachable;
+                return backend.encode(picture, .{ .first = rows.first, .end = rows.end }, force_keyframe);
+            },
+        }
+    }
+
+    fn refinementPending(self: *const Backend) bool {
+        return switch (self.*) {
+            inline else => |*backend| backend.refinementPending(),
+        };
+    }
+
+    fn refine(self: *Backend) !?[]const u8 {
+        return switch (self.*) {
+            inline else => |*backend| backend.refine(),
+        };
+    }
+};
+
+/// Every backend but software disabled.
+fn softwareOnly() Backend.Set {
+    var set = Backend.Set.initFull();
+    set.remove(.software);
+    return set;
+}
+
 /// One encoder session. A configuration change replaces the whole session and
 /// its RTP SSRC, which tells the gateway the media timeline restarted.
 ///
-/// Unchanged macroblocks are skipped, changed ones are motion-compensated
-/// (including scrolls) or intra coded, and macroblocks that rate control left
-/// coarse are refined once the screen stops changing.
+/// GPU backends encode whole pictures. The software backend skips unchanged
+/// macroblocks, motion-compensates (including scrolls) or intra codes changed
+/// ones, and refines macroblocks that rate control left coarse once the
+/// screen stops changing.
 const Encoder = struct {
-    h264: H264Encoder,
+    backend: Backend,
+    /// I420 planes for `.i420` backends; empty for `.capture` backends.
     planes: []u8,
     config: Config,
     generation: u32,
@@ -133,37 +235,45 @@ const Encoder = struct {
     ssrc: u32,
     rtp_sequence: u16,
     frame_index: u64 = 0,
-    /// False until the I420 planes hold a whole frame; later frames convert
-    /// only their damaged rows.
+    /// False until a whole frame was encoded; for `.i420` backends, until the
+    /// planes hold one, after which frames convert only their damaged rows.
     planes_complete: bool = false,
 
+    /// Starts the first backend in order that is not in `disabled` and adds
+    /// each one that fails to start to `disabled`, so later sessions skip it.
     fn open(
         allocator: std.mem.Allocator,
         config: Config,
         generation: u32,
         ssrc: u32,
+        disabled: *Backend.Set,
     ) !Encoder {
         const width: usize = config.encoded_width;
         const height: usize = config.encoded_height;
-        const planes = try allocator.alloc(u8, width * height * 3 / 2);
-        errdefer allocator.free(planes);
-        const h264 = try H264Encoder.init(allocator, .{
-            .width = config.encoded_width,
-            .height = config.encoded_height,
-            .qp = finest_qp,
-            .bitrate_kbps = config.bitrate_kbps,
-            .fps = config.fps,
-            .keyframe_interval = max_gop_length,
-            .max_gop_length = max_gop_length,
-        });
-        log.info("capturing {}x{} at {d} FPS and {d} kbps", .{
+        var backend = for (std.enums.values(Backend.Kind)) |kind| {
+            if (disabled.contains(kind)) continue;
+            if (Backend.init(kind, allocator, config)) |value| {
+                break value;
+            } else |err| {
+                if (kind == .software) return err;
+                log.info("{t} encoder unavailable ({t}); trying the next", .{ kind, err });
+                disabled.insert(kind);
+            }
+        } else unreachable; // software is never disabled
+        errdefer backend.deinit();
+        const planes = if (backend.takesCapture())
+            @constCast(&[_]u8{})
+        else
+            try allocator.alloc(u8, width * height * 3 / 2);
+        log.info("capturing {}x{} at {d} FPS and {d} kbps with the {t} encoder", .{
             config.raw_width,
             config.raw_height,
             config.fps,
             config.bitrate_kbps,
+            std.meta.activeTag(backend),
         });
         return .{
-            .h264 = h264,
+            .backend = backend,
             .planes = planes,
             .config = config,
             .generation = generation,
@@ -174,7 +284,7 @@ const Encoder = struct {
     }
 
     fn close(self: *Encoder, allocator: std.mem.Allocator) void {
-        self.h264.deinit();
+        self.backend.deinit();
         allocator.free(self.planes);
     }
 
@@ -186,6 +296,10 @@ const Encoder = struct {
         const raw_width: usize = self.config.raw_width;
         const raw_height: usize = self.config.raw_height;
         if (data.len < raw_width * raw_height * 4) return error.ShortVideoFrame;
+        if (self.backend.takesCapture()) {
+            self.planes_complete = true;
+            return self.backend.encodeCapture(data, raw_width * 4, damage, force_keyframe);
+        }
         const rows: Rows = if (self.planes_complete and width == raw_width and height == raw_height) .{
             .first = damage.first & ~@as(u32, 1),
             .end = @min(@as(u32, @intCast(height)), (damage.end + 1) & ~@as(u32, 1)),
@@ -208,17 +322,19 @@ const Encoder = struct {
         return self.encodePlanes(rows, force_keyframe);
     }
 
-    /// Encodes the converted planes, of which only `rows` changed.
+    /// Encodes the last picture again, of which only `rows` changed: from the
+    /// converted planes, or for `.capture` backends from the frame they kept.
     fn encodePlanes(self: *Encoder, rows: Rows, force_keyframe: bool) ![]const u8 {
+        if (self.backend.takesCapture()) return self.backend.encodeCapture(null, 0, rows, force_keyframe);
         const width: usize = self.config.encoded_width;
         const height: usize = self.config.encoded_height;
-        return self.h264.encode(.{
+        return self.backend.encodeI420(.{
             .y = self.planes[0 .. width * height],
             .u = self.planes[width * height ..][0 .. width * height / 4],
             .v = self.planes[width * height * 5 / 4 ..][0 .. width * height / 4],
             .y_stride = width,
             .chroma_stride = width / 2,
-        }, .{ .first = rows.first, .end = rows.end }, force_keyframe);
+        }, rows, force_keyframe);
     }
 
     /// Encodes the last picture again while nothing changes on screen: as a
@@ -227,7 +343,12 @@ const Encoder = struct {
     fn encodeIdle(self: *Encoder, keyframe: bool) !?[]const u8 {
         std.debug.assert(self.planes_complete);
         if (keyframe) return try self.encodePlanes(.{ .first = 0, .end = 0 }, true);
-        return self.h264.refine();
+        return self.backend.refine();
+    }
+
+    /// Whether `encodeIdle` would sharpen what rate control left coarse.
+    fn refinementPending(self: *const Encoder) bool {
+        return self.backend.refinementPending();
     }
 
     fn rtpTimestamp(self: *const Encoder) u32 {
@@ -249,6 +370,9 @@ keyframe_requested: bool = false,
 work_event_fd: std.posix.fd_t,
 notification_event_fd: std.posix.fd_t,
 thread: ?std.Thread = null,
+/// Backends sessions skip: those WAYMOTE_VIDEO_ENCODER excludes, and those
+/// that failed to start or to encode.
+disabled: Backend.Set = .initEmpty(),
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !VideoEncoder {
     const work_event_fd = try createEventFd();
@@ -260,7 +384,28 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !VideoEn
         .options = options,
         .work_event_fd = work_event_fd,
         .notification_event_fd = notification_event_fd,
+        .disabled = disabledBackends(),
     };
+}
+
+/// WAYMOTE_VIDEO_ENCODER names the one backend to try before software, such
+/// as `vaapi` or `software`, or is `auto` (the default) to try them all.
+fn disabledBackends() Backend.Set {
+    const value = std.mem.span(std.c.getenv("WAYMOTE_VIDEO_ENCODER") orelse return .initEmpty());
+    if (std.mem.eql(u8, value, "auto")) return .initEmpty();
+    const chosen = std.meta.stringToEnum(Backend.Kind, value) orelse {
+        log.warn("unknown WAYMOTE_VIDEO_ENCODER \"{s}\"; trying every encoder", .{value});
+        return .initEmpty();
+    };
+    var disabled = softwareOnly();
+    disabled.remove(chosen);
+    return disabled;
+}
+
+/// Stops later sessions from using a backend whose encode failed.
+fn disableBackend(self: *VideoEncoder, backend: *const Backend) void {
+    const kind = std.meta.activeTag(backend.*);
+    if (kind != .software) self.disabled.insert(kind);
 }
 
 pub fn start(self: *VideoEncoder) !void {
@@ -397,7 +542,7 @@ fn runInner(self: *VideoEncoder) !void {
                 continue;
             }
             const keyframe = self.takeKeyframeRequest();
-            if (!keyframe and !active.?.h264.refinementPending()) {
+            if (!keyframe and !active.?.refinementPending()) {
                 try self.waitForEvents(-1);
                 continue;
             }
@@ -408,6 +553,8 @@ fn runInner(self: *VideoEncoder) !void {
             }
             const refined = active.?.encodeIdle(keyframe) catch |err| {
                 log.warn("idle video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
+                // A failing backend is not retried; the next session uses the next one.
+                self.disableBackend(&active.?.backend);
                 active.?.close(self.allocator);
                 encoder = null;
                 reset_prepared = false;
@@ -446,7 +593,7 @@ fn runInner(self: *VideoEncoder) !void {
             encoder = null;
         }
         if (encoder == null) {
-            encoder = Encoder.open(self.allocator, config, metadata.generation, next_ssrc) catch |err| {
+            encoder = Encoder.open(self.allocator, config, metadata.generation, next_ssrc, &self.disabled) catch |err| {
                 log.warn("video encoder start failed: {t}; retrying in {d} ms", .{
                     err,
                     restart_delay_ms,
@@ -467,6 +614,7 @@ fn runInner(self: *VideoEncoder) !void {
 
         const access_unit = active.encode(frame.data, metadata.damage, self.takeKeyframeRequest()) catch |err| {
             log.warn("video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
+            self.disableBackend(&active.backend);
             active.close(self.allocator);
             encoder = null;
             reset_prepared = false;
@@ -768,6 +916,7 @@ test "Annex-B access units split into NAL units without start codes" {
 }
 
 test "an encoded keyframe starts with headers and an IDR slice" {
+    var software_only = softwareOnly();
     var encoder = try Encoder.open(std.testing.allocator, .{
         .raw_width = 64,
         .raw_height = 32,
@@ -775,7 +924,7 @@ test "an encoded keyframe starts with headers and an IDR slice" {
         .encoded_height = 32,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, &software_only);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 64 * 32 * 4);
     defer std.testing.allocator.free(frame);
@@ -791,6 +940,7 @@ test "an encoded keyframe starts with headers and an IDR slice" {
 }
 
 test "a requested keyframe interrupts the GOP" {
+    var software_only = softwareOnly();
     var encoder = try Encoder.open(std.testing.allocator, .{
         .raw_width = 64,
         .raw_height = 32,
@@ -798,7 +948,7 @@ test "a requested keyframe interrupts the GOP" {
         .encoded_height = 32,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, &software_only);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 64 * 32 * 4);
     defer std.testing.allocator.free(frame);
@@ -818,6 +968,7 @@ fn containsIdr(access_unit: []const u8) bool {
 }
 
 test "after a full frame only damaged rows, widened to whole chroma rows, are converted" {
+    var software_only = softwareOnly();
     var encoder = try Encoder.open(std.testing.allocator, .{
         .raw_width = 32,
         .raw_height = 8,
@@ -825,7 +976,7 @@ test "after a full frame only damaged rows, widened to whole chroma rows, are co
         .encoded_height = 8,
         .fps = 30,
         .bitrate_kbps = 1000,
-    }, 1, 1);
+    }, 1, 1, &software_only);
     defer encoder.close(std.testing.allocator);
     const frame = try std.testing.allocator.alloc(u8, 32 * 8 * 4);
     defer std.testing.allocator.free(frame);

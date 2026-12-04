@@ -111,6 +111,10 @@ The server requires FFmpeg with `libopus` and a Pulse-compatible audio source
 for audio, and the relevant Wayland protocols. Server release archives target
 Linux x86-64 and ARM64 (`aarch64`).
 
+On hosts with VA-API, `waymote-streamd` encodes H.264 on the GPU, and
+otherwise in software. [`docs/vaapi.md`](docs/vaapi.md) describes the host
+setup for Intel Quick Sync Video.
+
 ## Compositor compatibility
 
 Labwc is the compositor tested by this repository. Other wlroots compositors
