@@ -84,6 +84,7 @@ const buffer_enc_misc: c_int = 27;
 const misc_frame_rate: u32 = 0;
 const misc_rate_control: u32 = 1;
 const misc_hrd: u32 = 5;
+const coded_buf_status_bad_bitstream: u32 = 0x8000;
 
 const picture_invalid: u32 = 0x1;
 const picture_short_term_reference: u32 = 0x8;
@@ -794,7 +795,9 @@ fn addBuffer(self: *VaapiEncoder, buffers: []VAGenericID, count: *usize, kind: c
 }
 
 /// Maps the coded buffer after encoding and appends each segment the driver
-/// wrote to `output`. An empty result is an error.
+/// wrote to `output`. An empty result or a segment the driver marks as a bad
+/// bitstream is an error, so `encode` does not advance its reference and the
+/// caller falls back to the software encoder.
 fn readCoded(self: *VaapiEncoder) !void {
     const va = self.va;
     var mapped: ?*anyopaque = null;
@@ -803,6 +806,7 @@ fn readCoded(self: *VaapiEncoder) !void {
     const start = self.output.items.len;
     var segment: ?*const CodedBufferSegment = @ptrCast(@alignCast(mapped));
     while (segment) |value| : (segment = value.next) {
+        if (value.status & coded_buf_status_bad_bitstream != 0) return error.VaBadBitstream;
         if (value.size == 0) continue;
         try self.output.appendSlice(self.allocator, value.buf.?[0..value.size]);
     }
