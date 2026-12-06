@@ -402,8 +402,10 @@ fn disabledBackends() Backend.Set {
     return disabled;
 }
 
-/// Stops later sessions from using a backend whose encode failed.
-fn disableBackend(self: *VideoEncoder, backend: *const Backend) void {
+/// Stops later sessions from using a backend whose encode failed. A short
+/// frame or a failed allocation is not the backend's fault, so it stays.
+fn disableBackend(self: *VideoEncoder, backend: *const Backend, err: anyerror) void {
+    if (err == error.ShortVideoFrame or err == error.OutOfMemory) return;
     const kind = std.meta.activeTag(backend.*);
     if (kind != .software) self.disabled.insert(kind);
 }
@@ -554,7 +556,7 @@ fn runInner(self: *VideoEncoder) !void {
             const refined = active.?.encodeIdle(keyframe) catch |err| {
                 log.warn("idle video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
                 // A failing backend is not retried; the next session uses the next one.
-                self.disableBackend(&active.?.backend);
+                self.disableBackend(&active.?.backend, err);
                 active.?.close(self.allocator);
                 encoder = null;
                 reset_prepared = false;
@@ -614,7 +616,7 @@ fn runInner(self: *VideoEncoder) !void {
 
         const access_unit = active.encode(frame.data, metadata.damage, self.takeKeyframeRequest()) catch |err| {
             log.warn("video encode failed: {t}; retrying in {d} ms", .{ err, restart_delay_ms });
-            self.disableBackend(&active.backend);
+            self.disableBackend(&active.backend, err);
             active.close(self.allocator);
             encoder = null;
             reset_prepared = false;
