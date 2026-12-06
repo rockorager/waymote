@@ -231,6 +231,7 @@ info(video_encoder): capturing 2320x1664 at 30 FPS and 2000 kbps with the softwa
 | `LibvaUnavailable` | Install `libva2` and `libva-drm2` (step 2). |
 | `NoVaapiDevice` with no `cannot encode` line | No render node opened. Check the `render` group (step 3). |
 | `cannot encode: VaInitializeFailed` | The driver did not load. Check `vainfo` (step 4). |
+| `cannot encode: VaDriverUnsupported` | The node's driver is not iHD. streamd encodes only with iHD; set `LIBVA_DRIVER_NAME=iHD` on Intel GPUs that load another driver. |
 | `cannot encode` with another error | The driver lacks H.264 encode or colour conversion. Install the full-feature build (step 2). |
 
 A GPU encoder that fails during a session is disabled for later sessions of
