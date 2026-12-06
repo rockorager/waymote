@@ -804,9 +804,10 @@ fn addBuffer(self: *VaapiEncoder, buffers: []VAGenericID, count: *usize, kind: c
 }
 
 /// Maps the coded buffer after encoding and appends each segment the driver
-/// wrote to `output`. An empty result or a segment the driver marks as a bad
-/// bitstream is an error, so `encode` does not advance its reference and the
-/// caller falls back to the software encoder.
+/// wrote to `output`, without trailing zero padding. An empty result or a
+/// segment the driver marks as a bad bitstream is an error, so `encode` does
+/// not advance its reference and the caller falls back to the software
+/// encoder.
 fn readCoded(self: *VaapiEncoder) !void {
     const va = self.va;
     var mapped: ?*anyopaque = null;
@@ -819,6 +820,12 @@ fn readCoded(self: *VaapiEncoder) !void {
         if (value.size == 0) continue;
         try self.output.appendSlice(self.allocator, value.buf.?[0..value.size]);
     }
+    // iHD pads each CBR picture to its share of the bitrate with zero bytes
+    // after the slice, ignoring disable_bit_stuffing, so an idle screen
+    // would cost the whole bitrate. Decoders discard them as
+    // trailing_zero_8bits; the slice ends at its stop bit, which is nonzero.
+    const coded = std.mem.trimEnd(u8, self.output.items[start..], &.{0});
+    self.output.shrinkRetainingCapacity(start + coded.len);
     if (self.output.items.len == start) return error.VaEmptyCodedBuffer;
 }
 
