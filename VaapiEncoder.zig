@@ -321,6 +321,7 @@ const Va = struct {
     initialize: *const fn (VADisplay, *c_int, *c_int) callconv(.c) VAStatus,
     terminate: *const fn (VADisplay) callconv(.c) VAStatus,
     errorStr: *const fn (VAStatus) callconv(.c) [*:0]const u8,
+    queryVendorString: *const fn (VADisplay) callconv(.c) [*:0]const u8,
     getConfigAttributes: *const fn (VADisplay, c_int, c_int, [*]ConfigAttrib, c_int) callconv(.c) VAStatus,
     createConfig: *const fn (VADisplay, c_int, c_int, [*]ConfigAttrib, c_int, *VAGenericID) callconv(.c) VAStatus,
     destroyConfig: *const fn (VADisplay, VAGenericID) callconv(.c) VAStatus,
@@ -357,6 +358,7 @@ const Va = struct {
             .{ "initialize", "vaInitialize" },
             .{ "terminate", "vaTerminate" },
             .{ "errorStr", "vaErrorStr" },
+            .{ "queryVendorString", "vaQueryVendorString" },
             .{ "getConfigAttributes", "vaGetConfigAttributes" },
             .{ "createConfig", "vaCreateConfig" },
             .{ "destroyConfig", "vaDestroyConfig" },
@@ -410,10 +412,10 @@ const Device = struct {
     }
 
     /// Loads libva and returns the first render node (/dev/dri/renderD128 to
-    /// renderD135) whose driver encodes Constrained Baseline H.264 with CBR
-    /// and has video processing. Trying each node finds the Intel GPU on
-    /// machines where another GPU owns renderD128. Opening a node needs
-    /// membership of the `render` group or a logind seat ACL.
+    /// renderD135) whose driver is iHD, encodes Constrained Baseline H.264
+    /// with CBR, and has video processing. Trying each node finds the Intel
+    /// GPU on machines where another GPU owns renderD128. Opening a node
+    /// needs membership of the `render` group or a logind seat ACL.
     fn find() !Device {
         var va = try Va.load();
         errdefer va.close();
@@ -445,6 +447,13 @@ const Device = struct {
         // vaTerminate also frees the display after a failed vaInitialize.
         errdefer _ = va.terminate(display);
         if (va.initialize(display, &major, &minor) != 0) return error.VaInitializeFailed;
+        // Only iHD is known to write slices alone, matching the SPS and PPS
+        // `writeParameterSets` sends; another driver could add its own.
+        const vendor = std.mem.span(va.queryVendorString(display));
+        if (!std.mem.startsWith(u8, vendor, "Intel iHD driver")) {
+            log.info("VA driver \"{s}\" is not the iHD driver", .{vendor});
+            return error.VaDriverUnsupported;
+        }
         const entrypoint = try encodeEntrypoint(va, display);
         var vpp = [_]ConfigAttrib{.{ .type = config_attrib_rt_format, .value = 0 }};
         if (va.getConfigAttributes(display, profile_none, entrypoint_video_proc, &vpp, vpp.len) != 0 or
