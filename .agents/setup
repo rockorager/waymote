@@ -71,16 +71,16 @@ if [[ "$(zig version 2>/dev/null || true)" != 0.16.0 ]]; then
     rm -rf "$temporary"
 fi
 
-if [[ "$(go version 2>/dev/null || true)" != "go version go1.26.5 linux/amd64" ]]; then
+if [[ "$(go version 2>/dev/null || true)" != "go version go1.27.5 linux/amd64" ]]; then
     temporary="$(mktemp -d)"
     download \
-        https://go.dev/dl/go1.26.5.linux-amd64.tar.gz \
-        5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053 \
+        https://go.dev/dl/go1.27.5.linux-amd64.tar.gz \
+        174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 \
         "$temporary/go.tar.gz"
-    sudo rm -rf /opt/go-1.26.5
-    sudo mkdir -p /opt/go-1.26.5
-    sudo tar -xzf "$temporary/go.tar.gz" -C /opt/go-1.26.5 --strip-components=1
-    sudo ln -sfn /opt/go-1.26.5/bin/go /usr/local/bin/go
-    sudo ln -sfn /opt/go-1.26.5/bin/gofmt /usr/local/bin/gofmt
+    sudo rm -rf /opt/go-1.27.5
+    sudo mkdir -p /opt/go-1.27.5
+    sudo tar -xzf "$temporary/go.tar.gz" -C /opt/go-1.27.5 --strip-components=1
+    sudo ln -sfn /opt/go-1.27.5/bin/go /usr/local/bin/go
+    sudo ln -sfn /opt/go-1.27.5/bin/gofmt /usr/local/bin/gofmt
     rm -rf "$temporary"
 fi

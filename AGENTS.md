@@ -5,7 +5,7 @@ release procedures belong in this file rather than in the product overview.
 
 ## Toolchain and setup
 
-- Zig 0.16.0 and Go 1.26.5 are the supported toolchains.
+- Zig 0.16.0 and Go 1.27.5 are the supported toolchains.
 - Native builds require Wayland client and xkbcommon development packages.
 - FFmpeg with `libopus` is required at runtime for session audio, not at
   compile time.
